@@ -13,90 +13,61 @@ on:
       - "LICENSE"
   workflow_dispatch:
 
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
 jobs:
-  build-image:
+  build-sign:
     runs-on: ubuntu-latest
-
     permissions:
-      contents: write
+      contents: read
       packages: write
-      id-token: write # needed for signing the images with GitHub OIDC Token
+      id-token: write # required for keyless cosign signing
 
-    name: build-image
     steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 1
-
-      - name: Install Cosign
-        uses: sigstore/cosign-installer@v4.1.2
+      - name: Checkout
+        uses: actions/checkout@v4
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4.0.0
+        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4.0.0
+        uses: docker/setup-buildx-action@v3
 
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v4.1.0
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v3
         with:
-          registry: ghcr.io
+          registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@v6.0.0
-        with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            type=sha,format=short,prefix=sha-
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-
       - name: Build and push
         id: build
-        uses: docker/build-push-action@v7.1.0
+        uses: docker/build-push-action@v6
         with:
-          platforms: linux/amd64, linux/arm64
+          context: .
           push: true
-          provenance: false
-          sbom: false
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          platforms: linux/amd64,linux/arm64
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:main
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
-      - name: Sign images (Cosign keyless)
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-          IMAGE: ghcr.io/${{ github.repository }}
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign image (keyless)
         run: |
-          if [[ -z "${DIGEST}" ]]; then
-            echo "Error: build digest is empty, cannot sign" >&2
-            exit 1
-          fi
-          cosign sign --yes "${IMAGE}@${DIGEST}"
-
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+          cosign sign --yes \
+            "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}"
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DIGEST: ${{ steps.build.outputs.digest }}
+          COSIGN_EXPERIMENTAL: "1"
+
+      - name: Verify signature
         run: |
-          IMAGE="ghcr.io/${{ github.repository }}"
-          VERSION="${{ github.ref_name }}"
-
-          gh release create "${VERSION}" \
-            --generate-notes \
-            --title "${VERSION}" \
-            --notes "## Container Image
-
-          \`\`\`
-          docker pull ${IMAGE}:${VERSION#v}
-          \`\`\`
-
-          **Digest:** \`${DIGEST}\`
-
-          **All tags published:**
-          $(echo "${{ steps.meta.outputs.tags }}" | sed 's/^/- `/' | sed 's/$/`/')"
+          cosign verify \
+            --certificate-identity "https://github.com/${{ github.repository }}/.github/workflows/build-sign.yml@refs/heads/main" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}"
