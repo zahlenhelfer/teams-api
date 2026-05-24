@@ -62,22 +62,21 @@ jobs:
         with:
           platforms: linux/amd64, linux/arm64
           push: true
+          provenance: false
+          sbom: false
           tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
 
       - name: Sign images (Cosign keyless)
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-          TAGS: ${{ steps.meta.outputs.tags }}
+          IMAGE: ghcr.io/${{ github.repository }}
         run: |
-          images=""
-          for tag in ${TAGS}; do
-            images+="${tag}@${DIGEST} "
-          done
-
-          echo "Signing:"
-          echo "${images}"
-
-          cosign sign --yes ${images}
+          if [[ -z "${DIGEST}" ]]; then
+            echo "Error: build digest is empty, cannot sign" >&2
+            exit 1
+          fi
+          cosign sign --yes "${IMAGE}@${DIGEST}"
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
